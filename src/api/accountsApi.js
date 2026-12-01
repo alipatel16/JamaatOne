@@ -42,6 +42,12 @@ function normalizeDayBookPayload(payload) {
   };
 }
 
+function normalizeTakhmeenLink(payload) {
+  const considerTakhmeen = payload?.considerTakhmeen === true;
+  const takhmeenId = Number(payload?.takhmeenId);
+  return { considerTakhmeen, ...(considerTakhmeen && Number.isSafeInteger(takhmeenId) && takhmeenId > 0 ? { takhmeenId } : {}) };
+}
+
 function normalizePaymentPayload(payload, includeMuminId) {
   const fieldValues = Array.isArray(payload?.fieldValues)
     ? payload.fieldValues
@@ -54,7 +60,7 @@ function normalizePaymentPayload(payload, includeMuminId) {
 
   return {
     ...(includeMuminId ? { muminId: Number(payload?.muminId) } : {}),
-    ...(includeMuminId ? { considerTakhmeen: payload?.considerTakhmeen === true } : {}),
+    ...(includeMuminId ? normalizeTakhmeenLink(payload) : {}),
     categoryId: Number(payload?.categoryId),
     subCategoryId: payload?.subCategoryId ? Number(payload.subCategoryId) : null,
     amount: Number(payload?.amount),
@@ -99,7 +105,7 @@ function normalizeReceiptPayload(payload) {
     remarks: payload?.remarks || null,
     fieldValues,
     lines,
-    considerTakhmeen: payload?.considerTakhmeen === true
+    ...normalizeTakhmeenLink(payload)
   };
 }
 

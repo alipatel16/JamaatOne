@@ -1,8 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Alert, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
+import { ActivityIndicator, Alert, Modal, Platform, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
+import * as Print from "expo-print";
 import { accountsApi } from "../api/accountsApi";
 import { colors, radius, spacing } from "../theme";
-import { validateTakhmeen } from "../utils/takhmeen";
+import { collectPages } from "../utils/collectPages";
+import { printReceiptOnly } from "../utils/receiptWeb";
+import { takhmeenInYear, takhmeenStartYear, takhmeenYears, validateTakhmeen } from "../utils/takhmeen";
+import { takhmeenReceiptHtml } from "../utils/takhmeenReceipt";
 import Button from "./Button";
 import Card from "./Card";
 import DatePickerField, { localDateValue, transactionDateToIso } from "./DatePickerField";
@@ -13,6 +17,7 @@ import Select from "./Select";
 const money = value => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR" }).format(Number(value || 0));
 const date = value => value ? String(value).slice(0, 10) : "—";
 const emptyForm = categoryId => ({ muminId: "", categoryId: String(categoryId || ""), bankAccountId: "", niyatAmount: "", fromDate: localDateValue(), toDate: localDateValue(), remarks: "" });
+const PAGE_SIZE = 20;
 
 export default function TakhmeenPanel({ categories = [] }) {
   const { width } = useWindowDimensions();
@@ -24,6 +29,9 @@ export default function TakhmeenPanel({ categories = [] }) {
   const [categoryId, setCategoryId] = useState(String(categories[0]?.categoryId || ""));
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
+  const [year, setYear] = useState("");
+  const [catalog, setCatalog] = useState(null);
+  const yearCache = useRef(null);
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -38,28 +46,64 @@ export default function TakhmeenPanel({ categories = [] }) {
   const [detail, setDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
+  const [printError, setPrintError] = useState("");
+  const [printing, setPrinting] = useState(false);
   const detailRequest = useRef(0);
   const [deleting, setDeleting] = useState(null);
+  const accessibleCategory = categories.some(item => String(item.categoryId) === categoryId);
+  const catalogKey = `${categoryId}:${revision}`;
+  const yearCatalog = catalog?.key === catalogKey ? catalog : null;
+
+  useEffect(() => {
+    if (!accessibleCategory) return;
+    let active = true;
+    collectPages(pageNumber => accountsApi.getTakhmeen({ pageNumber, pageSize: 100, categoryId }), {
+      isActive: () => active
+    }).then(records => {
+      if (active) setCatalog({ key: catalogKey, records, years: takhmeenYears(records) });
+    }).catch(error => {
+      if (active) setCatalog({ key: catalogKey, error: error.message || "Unable to load pledge years." });
+    });
+    return () => { active = false; };
+  }, [accessibleCategory, categoryId, catalogKey]);
+
+  const needsCatalog = Boolean(year && !query);
+  const filterCatalog = needsCatalog ? yearCatalog : null;
 
   useEffect(() => {
     let active = true;
     async function load() {
-      if (!categories.some(item => String(item.categoryId) === categoryId)) return;
+      if (!accessibleCategory) return;
       setLoading(true);
       setError("");
+      if (needsCatalog && !filterCatalog) return;
       try {
-        const result = await accountsApi.getTakhmeen({ pageNumber: page, pageSize: 20, categoryId, search: query });
+        let result;
+        if (year) {
+          if (filterCatalog?.error) throw new Error(filterCatalog.error);
+          const key = JSON.stringify([categoryId, query, revision]);
+          const source = filterCatalog?.records || (yearCache.current?.key === key ? yearCache.current.records :
+            await collectPages(pageNumber => accountsApi.getTakhmeen({ pageNumber, pageSize: 100, categoryId, search: query }), {
+              isActive: () => active
+            }));
+          if (!active) return;
+          if (!filterCatalog) yearCache.current = { key, records: source };
+          const records = source.filter(item => takhmeenInYear(item, year));
+          result = { items: records.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), totalPages: Math.ceil(records.length / PAGE_SIZE), totalCount: records.length };
+        } else {
+          result = await accountsApi.getTakhmeen({ pageNumber: page, pageSize: PAGE_SIZE, categoryId, search: query });
+        }
         if (!active) return;
         setItems(Array.isArray(result?.items) ? result.items : []);
         setTotalPages(Math.max(1, Number(result?.totalPages || 1)));
         setTotalCount(Number(result?.totalCount || 0));
       } catch (error) {
-        if (active) { setItems([]); setError(error.message || "Unable to load takhmeen."); }
+        if (active) { setItems([]); setTotalCount(0); setTotalPages(1); setError(error.message || "Unable to load takhmeen."); }
       } finally { if (active) setLoading(false); }
     }
     load();
     return () => { active = false; };
-  }, [page, categoryId, query, revision, categories]);
+  }, [page, accessibleCategory, categoryId, query, revision, year, needsCatalog, filterCatalog]);
 
   useEffect(() => {
     let active = true;
@@ -77,19 +121,33 @@ export default function TakhmeenPanel({ categories = [] }) {
   const categoryOptions = categories.map(item => ({ value: String(item.categoryId), label: item.categoryName }));
   const refresh = () => { setPage(1); setRevision(value => value + 1); };
 
+  function applySearch() { setQuery(search.trim()); setPage(1); }
+
   function create() {
     setEditing(null); setPayer(null); setFormError(""); setForm(emptyForm(categoryId));
   }
 
   async function openDetail(item) {
     const request = ++detailRequest.current;
-    setDetail(item); setDetailLoading(true); setDetailError("");
+    setDetail(item); setDetailLoading(true); setDetailError(""); setPrintError("");
     try {
       const result = await accountsApi.getTakhmeenById(item.takhmeenId);
       if (request === detailRequest.current) setDetail(result);
     } catch (error) {
       if (request === detailRequest.current) setDetailError(error.message || "Unable to load takhmeen details.");
     } finally { if (request === detailRequest.current) setDetailLoading(false); }
+  }
+
+  async function printDetail() {
+    if (!detail || detailLoading || detailError || printing) return;
+    setPrinting(true); setPrintError("");
+    try {
+      const html = takhmeenReceiptHtml(detail, year || takhmeenStartYear(detail));
+      if (Platform.OS === "web") await printReceiptOnly(html);
+      else await Print.printAsync({ html, width: 595, height: 842 });
+    } catch (error) {
+      setPrintError(error.message || "Unable to print Takhmeen receipt.");
+    } finally { setPrinting(false); }
   }
 
   function edit() {
@@ -131,8 +189,10 @@ export default function TakhmeenPanel({ categories = [] }) {
   }
 
   if (!categories.length) return null;
+  const years = [...(yearCatalog?.years || [])];
+  if (year && !years.includes(year)) years.unshift(year);
   const bankLocked = editing && (Number(editing.paidAmount) > 0 || editing.history?.length > 0);
-  const closeDetail = () => { if (!deleting) { detailRequest.current += 1; setDetail(null); } };
+  const closeDetail = () => { if (!deleting && !printing) { detailRequest.current += 1; setDetail(null); } };
 
   return (
     <View>
@@ -141,20 +201,33 @@ export default function TakhmeenPanel({ categories = [] }) {
         <Button title="Record takhmeen" compact onPress={create} />
       </View>
       <Card>
-        <Select label="FMB category" value={categoryId} options={categoryOptions} onChange={value => { setCategoryId(value); setPage(1); }} />
-        <Input label="Search" placeholder="Member name or ITS" value={search} onChangeText={setSearch} onSubmitEditing={() => { setQuery(search.trim()); setPage(1); }} />
-        <View style={styles.actions}><Button title="Search" compact onPress={() => { setQuery(search.trim()); setPage(1); }} /><Button title="Refresh" compact variant="outline" onPress={refresh} /></View>
+        <Select label="FMB category" value={categoryId} options={categoryOptions} onChange={value => {
+          if (value !== categoryId) { setCategoryId(value); setYear(""); setPage(1); }
+        }} />
+        <Select label="Pledge start year (Gregorian)"
+          value={year}
+          placeholder={yearCatalog ? "All years" : "Loading pledge years…"}
+          options={[{ label: yearCatalog ? "All years" : "Loading pledge years…", value: "" }, ...years.map(value => ({ label: value, value }))]}
+          disabled={!yearCatalog}
+          onChange={value => { setYear(value); setPage(1); }}
+        />
+        {yearCatalog?.error && !needsCatalog ? <Text style={styles.error}>Unable to load years. Select Refresh to try again.</Text> : null}
+        <Input label="Search" placeholder="Member name or ITS" value={search} onChangeText={setSearch} onSubmitEditing={applySearch} />
+        <View style={styles.actions}>
+          <Button title="Search" compact onPress={applySearch} />
+          <Button title="Refresh" compact variant="outline" onPress={refresh} />
+        </View>
       </Card>
       {error ? <Text style={styles.error}>{error}</Text> : null}
       {loading ? <ActivityIndicator color={colors.primary} /> : <>
-        <Text style={styles.meta}>{totalCount} takhmeen records</Text>
+        <Text style={styles.meta}>{totalCount} takhmeen records{year ? ` · Start year ${year}` : ""}</Text>
         {items.map(item => <Card key={String(item.takhmeenId)}>
           <View style={styles.header}><View style={styles.flex}><Text style={styles.name}>{item.muminName || `Mumin ${item.muminId}`}</Text><Text style={styles.meta}>ITS {item.muminItsId || "—"} · {item.status || "—"}</Text></View><Button title="Details" compact variant="outline" onPress={() => openDetail(item)} /></View>
           <Text style={styles.meta}>{item.categoryName} · {date(item.fromDate)} to {date(item.toDate)}</Text>
           <Text style={styles.meta}>{item.bankAccountName || "—"}</Text>
           <View style={styles.metrics}>{[["Niyat", item.niyatAmount], ["Paid", item.paidAmount], ["Remaining", item.remainingAmount]].map(([label, amount]) => <View key={label} style={styles.metric}><Text style={styles.meta}>{label}</Text><Text style={styles.amount}>{money(amount)}</Text></View>)}</View>
         </Card>)}
-        {!items.length && !error ? <Card><Text style={styles.meta}>No takhmeen found for this category.</Text></Card> : null}
+        {!items.length && !error ? <Card><Text style={styles.meta}>{year ? `No takhmeen starting in ${year} match these filters.` : "No takhmeen found for this category."}</Text></Card> : null}
       </>}
       <View style={styles.pagination}><Button title="Previous" compact variant="outline" disabled={loading || page <= 1} onPress={() => setPage(value => value - 1)} /><Text style={styles.meta}>Page {page} of {totalPages}</Text><Button title="Next" compact variant="outline" disabled={loading || page >= totalPages} onPress={() => setPage(value => value + 1)} /></View>
 
@@ -182,11 +255,12 @@ export default function TakhmeenPanel({ categories = [] }) {
       <Modal visible={Boolean(detail)} transparent animationType="fade" onRequestClose={closeDetail}>
         <View style={[styles.backdrop, phone && styles.backdropPhone]}><View style={[styles.sheet, phone && styles.sheetPhone]}>
           <ScrollView contentContainerStyle={styles.sheetContent}>
-            <View style={styles.header}><Text style={styles.title}>Takhmeen details</Text><Button title="Close" compact variant="outline" disabled={Boolean(deleting)} onPress={closeDetail} /></View>
+            <View style={styles.header}><Text style={styles.title}>Takhmeen details</Text><Button title="Close" compact variant="outline" disabled={Boolean(deleting) || printing} onPress={closeDetail} /></View>
             {detailLoading ? <ActivityIndicator color={colors.primary} /> : null}
             {detailError ? <Text style={styles.error}>{detailError}</Text> : null}
             {detail ? <>
               <Text style={styles.name}>{detail.muminName || `Mumin ${detail.muminId}`}</Text><Text style={styles.meta}>ITS {detail.muminItsId || "—"} · {detail.status || "—"}</Text>
+              <Text style={styles.meta}>Family members: {detail.familyMemberCount ?? "—"}</Text>
               <Text style={styles.meta}>{detail.categoryName} · {detail.bankAccountName}</Text><Text style={styles.meta}>{date(detail.fromDate)} to {date(detail.toDate)}</Text>
               <View style={styles.metrics}>{[["Niyat", detail.niyatAmount], ["Paid", detail.paidAmount], ["Remaining", detail.remainingAmount]].map(([label, amount]) => <View key={label} style={styles.metric}><Text style={styles.meta}>{label}</Text><Text style={styles.amount}>{money(amount)}</Text></View>)}</View>
               {detail.remarks ? <Text style={styles.meta}>{detail.remarks}</Text> : null}
@@ -199,7 +273,9 @@ export default function TakhmeenPanel({ categories = [] }) {
               </View>)}
               {!detailLoading && !detailError && !detail.history?.length ? <Text style={styles.meta}>No payments linked yet.</Text> : null}
               {detailError && !detailLoading ? <Button title="Retry details" compact variant="outline" onPress={() => openDetail(detail)} /> : null}
-              {!detailLoading && !detailError && String(detail.status).toUpperCase() !== "CANCELLED" ? <View style={styles.actions}><Button title="Edit" variant="outline" disabled={Boolean(deleting)} onPress={edit} /><Button title="Delete" variant="danger" loading={Boolean(deleting)} onPress={remove} /></View> : null}
+              {printError ? <Text style={styles.error}>{printError}</Text> : null}
+              {!detailLoading && !detailError ? <View style={styles.actions}><Button title="Print Takhmeen receipt" variant="outline" loading={printing} disabled={Boolean(deleting)} onPress={printDetail} /></View> : null}
+              {!detailLoading && !detailError && String(detail.status).toUpperCase() !== "CANCELLED" ? <View style={styles.actions}><Button title="Edit" variant="outline" disabled={Boolean(deleting) || printing} onPress={edit} /><Button title="Delete" variant="danger" disabled={printing} loading={Boolean(deleting)} onPress={remove} /></View> : null}
             </> : null}
           </ScrollView>
         </View></View>

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -25,7 +25,8 @@ import DatePickerField, { localDateValue, transactionDateToIso } from "./DatePic
 import Input from "./Input";
 import RemoteMumineenSelect from "./RemoteMumineenSelect";
 import Select from "./Select";
-import { isFmbCategory } from "../utils/takhmeen";
+import { collectPages } from "../utils/collectPages";
+import { isFmbCategory, matchesTakhmeenPayer, validateTakhmeenPayment } from "../utils/takhmeen";
 import {
   chequeNumberForReceiptLine,
   validateReceiptChequeNumbers
@@ -47,6 +48,7 @@ function createEmptyForm() {
     bankAccountId: "",
     paymentReference: "",
     considerTakhmeen: false,
+    takhmeenId: "",
     remarks: "",
     transactionDate: localDateValue(),
     fieldValues: {}
@@ -66,14 +68,14 @@ function createEmptyReceiptLine() {
 
 function validateSplitPayment(totalAmount, lines) {
   const items = Array.isArray(lines) ? lines : [];
-  if (!items.length) return "Add at least one payment method.";
+  if (items.length < 2) return "Add at least two payment lines, or use a single payment method.";
 
   for (let index = 0; index < items.length; index += 1) {
     const line = items[index] || {};
     if (!line.paymentMethodId) {
       return `Please select a payment method for split payment ${index + 1}.`;
     }
-    if (!line.amount || Number(line.amount) <= 0) {
+    if (!Number.isFinite(Number(line.amount)) || Number(line.amount) <= 0) {
       return `Enter a valid amount for split payment ${index + 1}.`;
     }
   }
@@ -380,8 +382,35 @@ export default function PaymentPanel({
   const [family, setFamily] = useState([]);
   const [familyLoading, setFamilyLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [useMultipleMethods, setUseMultipleMethods] = useState(false);
   const [receiptLines, setReceiptLines] = useState([createEmptyReceiptLine()]);
+  const [takhmeenList, setTakhmeenList] = useState(null);
+  const [takhmeenRevision, setTakhmeenRevision] = useState(0);
+  const showTakhmeen = !editingId && isFmbCategory(categories.find(item => String(item.categoryId) === String(form.categoryId)));
+  const linkTakhmeen = showTakhmeen && form.considerTakhmeen;
+  const { muminId: takhmeenMuminId, categoryId: takhmeenCategoryId } = form;
+  const takhmeenKey = showForm && linkTakhmeen && takhmeenMuminId
+    ? `${takhmeenMuminId}:${takhmeenCategoryId}:${takhmeenRevision}` : null;
+  const takhmeenResult = takhmeenKey && takhmeenList?.key === takhmeenKey ? takhmeenList : null;
+  const takhmeenLoading = Boolean(takhmeenKey && !takhmeenResult);
+
+  useEffect(() => {
+    let active = true;
+    setTakhmeenList(null);
+    if (takhmeenKey) {
+      const filters = { muminId: takhmeenMuminId, categoryId: takhmeenCategoryId };
+      collectPages(pageNumber => accountsApi.getTakhmeen({ ...filters, pageNumber, pageSize: 100 }), {
+        include: item => matchesTakhmeenPayer(item, filters),
+        isActive: () => active
+      }).then(items => {
+        if (active) setTakhmeenList({ key: takhmeenKey, items });
+      }).catch(error => {
+        if (active) setTakhmeenList({ key: takhmeenKey, error: error.message || "Unable to load Takhmeen." });
+      });
+    }
+    return () => { active = false; };
+  }, [takhmeenKey, takhmeenMuminId, takhmeenCategoryId]);
 
   const [detail, setDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -652,6 +681,7 @@ export default function PaymentPanel({
       ...current,
       categoryId,
       considerTakhmeen: false,
+      takhmeenId: "",
       subCategoryId: "",
       bankAccountId: "",
       fieldValues: {}
@@ -697,6 +727,7 @@ export default function PaymentPanel({
     setForm(current => ({
       ...current,
       muminId,
+      takhmeenId: "",
       fieldValues: {}
     }));
 
@@ -756,7 +787,7 @@ export default function PaymentPanel({
     if (subCategories.length > 0 && !form.subCategoryId) {
       return "Please select a payment subcategory.";
     }
-    if (!form.amount || Number(form.amount) <= 0) return "Enter a valid payment amount.";
+    if (!Number.isFinite(Number(form.amount)) || Number(form.amount) <= 0) return "Enter a valid payment amount.";
     if (useMultipleMethods && !editingId) {
       const splitValidation = validateSplitPayment(form.amount, receiptLines);
       if (splitValidation) return splitValidation;
@@ -767,6 +798,9 @@ export default function PaymentPanel({
     }
     if (!form.bankAccountId) return "Please select a bank account.";
     if (!form.transactionDate) return "Please select a transaction date.";
+    if (linkTakhmeen && !takhmeenResult?.items?.some(item => String(item.takhmeenId) === form.takhmeenId)) {
+      return "Select a Takhmeen for this payment.";
+    }
 
     const missing = fields.find(
       field =>
@@ -787,7 +821,7 @@ export default function PaymentPanel({
 
     return {
       ...(editingId ? {} : { muminId: Number(form.muminId) }),
-      ...(!editingId ? { considerTakhmeen: form.considerTakhmeen === true && isFmbCategory(categories.find(item => String(item.categoryId) === String(form.categoryId))) } : {}),
+      ...(!editingId ? takhmeenPayload() : {}),
       categoryId: Number(form.categoryId),
       // No configured/selected subcategory must be sent as null, not 0.
       subCategoryId: form.subCategoryId ? Number(form.subCategoryId) : null,
@@ -825,20 +859,41 @@ export default function PaymentPanel({
         drawerBank: null,
         remarks: null
       })),
-      considerTakhmeen: form.considerTakhmeen === true && isFmbCategory(categories.find(item => String(item.categoryId) === String(form.categoryId)))
+      ...takhmeenPayload()
     };
   }
 
+  function takhmeenPayload() {
+    return { considerTakhmeen: linkTakhmeen, ...(linkTakhmeen ? { takhmeenId: Number(form.takhmeenId) } : {}) };
+  }
+
   async function savePayment() {
+    if (savingRef.current) return;
     const validation = validateForm();
     if (validation) {
       setFormError(validation);
       return;
     }
 
+    savingRef.current = true;
     try {
       setSaving(true);
       setFormError("");
+      if (linkTakhmeen) {
+        // The balance may have changed since this dialog loaded.
+        const latest = await accountsApi.getTakhmeenById(form.takhmeenId);
+        const amounts = useMultipleMethods ? receiptLines.map(line => line.amount) : [form.amount];
+        const balanceError = validateTakhmeenPayment(form, latest, amounts);
+        if (balanceError) {
+          setFormError(balanceError);
+          if (matchesTakhmeenPayer(latest, form)) {
+            setTakhmeenList(current => current?.key === takhmeenKey
+              ? { ...current, items: current.items.map(item => String(item.takhmeenId) === form.takhmeenId ? latest : item) }
+              : current);
+          }
+          return;
+        }
+      }
       if (editingId) {
         await accountsApi.updatePayment(editingId, buildPayload());
       } else if (useMultipleMethods) {
@@ -853,6 +908,7 @@ export default function PaymentPanel({
     } catch (requestError) {
       setFormError(requestError.message || "Unable to save payment.");
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -1280,20 +1336,43 @@ export default function PaymentPanel({
                 ) : null}
 
                 <Text style={styles.formSectionTitle}>Payment details</Text>
-                {!editingId && isFmbCategory(categories.find(item => String(item.categoryId) === String(form.categoryId))) ? (
+                {showTakhmeen ? (
                   <Pressable
                     accessibilityRole="checkbox"
                     accessibilityState={{ checked: form.considerTakhmeen === true }}
                     style={styles.takhmeenCheckbox}
                     disabled={saving}
-                    onPress={() => setForm(current => ({ ...current, considerTakhmeen: !current.considerTakhmeen }))}
+                    onPress={() => {
+                      setFormError("");
+                      setTakhmeenRevision(value => value + 1);
+                      setForm(current => ({ ...current, considerTakhmeen: !current.considerTakhmeen, takhmeenId: "" }));
+                    }}
                   >
                     <MaterialCommunityIcons name={form.considerTakhmeen ? "checkbox-marked" : "checkbox-blank-outline"} size={24} color={colors.primaryStrong} />
                     <View style={{ flex: 1 }}>
                       <Text style={styles.label}>Consider Takhmeen</Text>
-                      <Text style={styles.meta}>Count this payment toward the member’s eligible FMB takhmeen.</Text>
+                      <Text style={styles.meta}>Count this payment toward a Takhmeen for the selected member.</Text>
                     </View>
                   </Pressable>
+                ) : null}
+                {linkTakhmeen ? (
+                  takhmeenResult?.error ? <View style={styles.splitToggleBlock}>
+                    <Text style={styles.helper}>{takhmeenResult.error}</Text>
+                    <Button title="Retry Takhmeen lookup" compact variant="outline" onPress={() => setTakhmeenRevision(value => value + 1)} />
+                  </View> : <Select
+                    label="Takhmeen"
+                    value={form.takhmeenId}
+                    disabled={saving || !takhmeenResult?.items?.length}
+                    options={(takhmeenResult?.items || []).map(item => ({
+                      value: String(item.takhmeenId),
+                      label: `#${item.takhmeenId} · ${String(item.fromDate || "").slice(0, 10)} to ${String(item.toDate || "").slice(0, 10)} · ${item.remainingAmount == null ? "Balance unavailable" : `${money(item.remainingAmount)} remaining`}${item.status ? ` · ${item.status}` : ""}`
+                    }))}
+                    placeholder={!form.muminId ? "Select the Mumin first" : takhmeenLoading ? "Loading Takhmeen…" : takhmeenResult?.items?.length ? "Select a Takhmeen" : "No Takhmeen for this member and category"}
+                    onChange={takhmeenId => {
+                      setFormError("");
+                      setForm(current => ({ ...current, takhmeenId }));
+                    }}
+                  />
                 ) : null}
                 <Input
                   label="Amount"
@@ -1321,7 +1400,7 @@ export default function PaymentPanel({
                     />
                     <Text style={styles.splitHelper}>
                       {useMultipleMethods
-                        ? "Split the total amount across one or more payment methods. The split amounts must add up to the total above."
+                        ? "Split the total amount across at least two payment lines. The split amounts must add up to the total above."
                         : "Optional: split this payment across cash, UPI, bank transfer, or other configured methods."}
                     </Text>
                   </View>
@@ -1333,7 +1412,7 @@ export default function PaymentPanel({
                       <View key={`receipt-line-${index}`} style={styles.splitLineCard}>
                         <View style={styles.splitLineHeader}>
                           <Text style={styles.splitLineTitle}>Payment method {index + 1}</Text>
-                          {receiptLines.length > 1 ? (
+                          {receiptLines.length > 2 ? (
                             <Pressable
                               onPress={() => removeReceiptLine(index)}
                               style={styles.splitRemoveButton}
@@ -1442,7 +1521,8 @@ export default function PaymentPanel({
                     configurationLoading ||
                     subCategoriesLoading ||
                     fieldsLoading ||
-                    familyLoading
+                    familyLoading ||
+                    takhmeenLoading
                   }
                   onPress={savePayment}
                 />

@@ -256,12 +256,21 @@ export function printReceiptOnly(html) {
           return;
         }
 
-        setTimeout(() => {
+        const cleanup = () => {
+          clearTimeout(fallback);
+          iframe.remove();
+        };
+        // Keep the source document alive while the browser opens its preview.
+        const fallback = setTimeout(cleanup, 180_000);
+        printWindow.addEventListener("afterprint", cleanup, { once: true });
+        try {
           printWindow.focus();
           printWindow.print();
-          setTimeout(() => iframe.remove(), 1000);
           resolve();
-        }, 250);
+        } catch (error) {
+          cleanup();
+          reject(error);
+        }
       };
 
       document.body.appendChild(iframe);

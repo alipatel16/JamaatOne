@@ -1,35 +1,8 @@
 import { Platform } from "react-native";
 
-export const colors = {
-  primary: "#247C70",
-  primaryStrong: "#145A52",
-  primaryDark: "#103F3B",
-  primarySoft: "#E8F5F2",
-  primarySoftStrong: "#D7EFEA",
-  accent: "#C89B46",
-  accentStrong: "#9E742B",
-  accentSoft: "#FBF4E7",
-  background: "#F5F7F9",
-  backgroundAlt: "#EEF2F4",
-  surface: "#FFFFFF",
-  surfaceMuted: "#F9FBFC",
-  surfaceTint: "#F2F8F7",
-  text: "#172321",
-  textSoft: "#465653",
-  muted: "#778481",
-  border: "#E4EAE8",
-  borderStrong: "#D2DCDA",
-  danger: "#C45151",
-  dangerSoft: "#FCEEEE",
-  success: "#357A59",
-  successSoft: "#EAF5EF",
-  warning: "#A36E25",
-  warningSoft: "#FFF4E2",
-  info: "#4E6F91",
-  infoSoft: "#EDF4FA",
-  shadow: "#102D29",
-  overlay: "rgba(16, 35, 33, 0.42)"
-};
+import { colors } from "./themeColors";
+
+export { colors };
 
 export const spacing = {
   xxs: 4,

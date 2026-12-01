@@ -1,17 +1,17 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo } from "react";
 import { Image, Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { router } from "expo-router";
 import MaterialCommunityIcons from "@expo/vector-icons/MaterialCommunityIcons";
 
-import { apiRequest } from "../../src/api/client";
-import { endpoints } from "../../src/api/endpoints";
 import Card from "../../src/components/Card";
-import LoadingView from "../../src/components/LoadingView";
 import Screen from "../../src/components/Screen";
 import TodayFmbMenu from "../../src/components/fmb/TodayFmbMenu";
 import AnnouncementFeed from "../../src/components/AnnouncementFeed";
+import DashboardMiqaats from "../../src/components/DashboardMiqaats";
 import { canAccessFmb, canAccessMumineen, canViewAccounts, canManageJamaat, canManageUsers, canManageAnnouncements } from "../../src/constants/roles";
 import { useAuth } from "../../src/context/AuthContext";
+import useCommunityDay from "../../src/hooks/useCommunityDay";
+import { getMumineenDay } from "../../src/services/mumineenCalendar";
 import { colors, radius, spacing } from "../../src/theme";
 
 const QUICK_LINKS = [
@@ -27,12 +27,8 @@ export default function DashboardScreen() {
   const { width } = useWindowDimensions();
   const { user } = useAuth();
   const manager = canManageJamaat(user);
-  const [data, setData] = useState(null);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    apiRequest(endpoints.dashboard).then(setData).catch(e => setError(e.message));
-  }, []);
+  const day = useCommunityDay();
+  const today = useMemo(() => getMumineenDay(day), [day]);
 
   const quickLinks = useMemo(() => QUICK_LINKS.filter(item => {
     if (item.access === "accounts") return canViewAccounts(user);
@@ -46,8 +42,6 @@ export default function DashboardScreen() {
   const phone = width < 600;
   const narrow = width < 340;
 
-  if (!data && !error) return <LoadingView />;
-
   return (
     <Screen>
       <View style={[styles.hero, phone && styles.heroPhone, wide && styles.heroWide]}>
@@ -56,14 +50,12 @@ export default function DashboardScreen() {
           <Text style={[styles.greeting, phone && styles.greetingPhone]}>Salaam, {user?.firstName || user?.name || "Member"}</Text>
           <Text style={styles.heroText}>Everything important for your Jamaat, at a glance.</Text>
           <View style={styles.dateRow}>
-            <View style={styles.datePill}><Text style={styles.dateText}>{data?.gregorianDate || "Today"}</Text></View>
-            {data?.hijriDate ? <View style={[styles.datePill, styles.hijriPill]}><Text style={styles.hijriText}>{data.hijriDate}</Text></View> : null}
+            <View style={styles.datePill}><Text style={styles.dateText}>{today.date.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })}</Text></View>
+            <View style={[styles.datePill, styles.hijriPill]}><Text style={styles.hijriText}>{today.hijriDay} {today.hijriMonthName} {today.hijriYear} H</Text></View>
           </View>
         </View>
         <View style={styles.heroMark}><Image source={require("../../assets/favicon.png")} style={styles.heroMarkImage} resizeMode="contain" accessible={false} /></View>
       </View>
-
-      {error ? <View style={styles.errorBox}><Text style={styles.error}>{error}</Text></View> : null}
 
       <Text style={styles.sectionEyebrow}>QUICK ACCESS</Text>
       <View style={[styles.quickGrid, phone && styles.quickGridPhone]}>
@@ -103,7 +95,8 @@ export default function DashboardScreen() {
               </Pressable>
           </View>
 
-          <AnnouncementFeed key={user?.userId} embedded />
+          <AnnouncementFeed key={`${user?.userId}:${day}`} dashboardDay={day} />
+          <DashboardMiqaats today={day} />
         </View>
 
         <View style={[styles.sideColumn, phone && styles.sideColumnPhone]}>
@@ -148,8 +141,6 @@ const styles = StyleSheet.create({
   hijriText: { color: "#F1D9A8", fontSize: 11, fontWeight: "900" },
   heroMark: { position: "absolute", right: -18, bottom: -40, width: 210, height: 210, borderRadius: 105, backgroundColor: "rgba(255,255,255,0.055)", alignItems: "center", justifyContent: "center" },
   heroMarkImage: { width: 128, height: 128, opacity: 0.18 },
-  errorBox: { backgroundColor: colors.dangerSoft, padding: spacing.md, borderRadius: radius.md, marginBottom: spacing.md },
-  error: { color: colors.danger, fontWeight: "700" },
   sectionEyebrow: { color: colors.accentStrong, fontSize: 10, fontWeight: "900", letterSpacing: 1.2, marginBottom: spacing.sm },
   quickGrid: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm, marginBottom: spacing.xl },
   quickGridPhone: { justifyContent: "space-between", columnGap: 0, rowGap: spacing.sm },

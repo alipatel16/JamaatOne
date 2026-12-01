@@ -1,71 +1,45 @@
 import React, { useEffect, useMemo, useState } from "react";
 import * as Location from "expo-location";
-import { Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
+import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 
 import Screen from "../../src/components/Screen";
 import LoadingView from "../../src/components/LoadingView";
 import { colors, spacing } from "../../src/theme";
-import { cleanPrayerTime, fromIsoDate, getPrayerCalendar, getPrayerTimes, toIsoDate } from "../../src/services/islamicData";
+import { clockInZone, deviceTimeZone, fromIsoDate, getPrayerCalendar, getPrayerTimes, nearestPrayer, prayerTime, toIsoDate } from "../../src/services/islamicData";
+import { getMumineenDay } from "../../src/services/mumineenCalendar";
 
 const PRAYER_DEFINITIONS = [
-  { key: "Imsak", name: "Sihori End", group: "MORNING" },
-  { key: "Fajr", name: "Fajr", group: "MORNING" },
-  { key: "Sunrise", name: "Sunrise", group: "MORNING" },
-  { key: "Dhuhr", name: "Zawal", group: "AFTERNOON" },
-  { key: "Asr", name: "Asr", group: "AFTERNOON" },
-  { key: "Maghrib", name: "Maghrib", group: "EVENING" },
-  { key: "Isha", name: "Isha", group: "EVENING" },
-  { key: "Midnight", name: "Nisf Ul Layl", group: "EVENING" }
+  { key: "sihori", name: "Sihori end", short: "Sihori", group: "MORNING" },
+  { key: "fajr", name: "Fajr Azaan", short: "Fajr", group: "MORNING" },
+  { key: "sunrise", name: "Sunrise", short: "Sunrise", group: "MORNING" },
+  { key: "zawaal", name: "Zawaal", short: "Zawaal", group: "AFTERNOON" },
+  { key: "zohr_end", name: "Zohr end", short: "Zohr end", group: "AFTERNOON", end: true },
+  { key: "asr_end", name: "Asr end", short: "Asr end", group: "AFTERNOON", end: true },
+  { key: "maghrib", name: "Maghrib", short: "Maghrib", group: "EVENING" },
+  { key: "maghrib_end", name: "Maghrib end", short: "Maghrib end", group: "EVENING", end: true },
+  { key: "nisful_layl", name: "Nisful Layl", short: "Nisful Layl", group: "EVENING" },
+  { key: "nisful_layl_end", name: "Nisful Layl end", short: "Layl end", group: "EVENING", end: true }
 ];
 
-const GROUP_LABELS = {
-  MORNING: "Morning",
-  AFTERNOON: "Afternoon",
-  EVENING: "Evening"
-};
-
-function timeToMinutes(value) {
-  const clean = cleanPrayerTime(value);
-  const [hours, minutes] = clean.split(":").map(Number);
-  return Number.isFinite(hours) && Number.isFinite(minutes) ? hours * 60 + minutes : null;
-}
-
-function getNearestPrayer(items, now = new Date()) {
-  const nowMinutes = now.getHours() * 60 + now.getMinutes();
-  let nearest = null;
-  let smallestDifference = Infinity;
-
-  items.forEach(item => {
-    const target = timeToMinutes(item.time);
-    if (target == null) return;
-    const difference = Math.min(
-      Math.abs(target - nowMinutes),
-      Math.abs(target + 1440 - nowMinutes),
-      Math.abs(target - 1440 - nowMinutes)
-    );
-    if (difference < smallestDifference) {
-      smallestDifference = difference;
-      nearest = item;
-    }
-  });
-
-  return nearest;
-}
+const GROUP_LABELS = { MORNING: "Morning", AFTERNOON: "Afternoon", EVENING: "Evening" };
 
 export default function NamazScreen() {
   const { width } = useWindowDimensions();
   const isWide = width >= 820;
   const phone = width < 600;
   const narrow = width < 380;
-  const [selectedDate, setSelectedDate] = useState(toIsoDate(new Date()));
+  const [selectedDate, setSelectedDate] = useState(() => toIsoDate(new Date()));
   const [location, setLocation] = useState(null);
   const [locationName, setLocationName] = useState("Current location");
-  const [result, setResult] = useState(null);
-  const [monthDays, setMonthDays] = useState([]);
+  const [locationLoading, setLocationLoading] = useState(true);
+  const [locationError, setLocationError] = useState("");
   const [mode, setMode] = useState("DAY");
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [schedule, setSchedule] = useState(null);
   const [clockTick, setClockTick] = useState(Date.now());
+  const scheduleDate = mode === "DAY" ? selectedDate : selectedDate.slice(0, 7) + "-01";
+  const scheduleKey = JSON.stringify([location, mode, scheduleDate, revision]);
+  const currentSchedule = schedule?.key === scheduleKey ? schedule : null;
 
   useEffect(() => {
     requestLocation();
@@ -73,13 +47,15 @@ export default function NamazScreen() {
 
   useEffect(() => {
     if (!location) return;
-    loadDay();
-  }, [location, selectedDate]);
-
-  useEffect(() => {
-    if (!location || mode !== "MONTH") return;
-    loadMonth();
-  }, [location, mode, selectedDate]);
+    const controller = new AbortController();
+    const load = mode === "DAY" ? getPrayerTimes : getPrayerCalendar;
+    load({ ...location, date: scheduleDate, signal: controller.signal }).then(data => {
+      if (!controller.signal.aborted) setSchedule({ key: scheduleKey, data });
+    }).catch(error => {
+      if (!controller.signal.aborted) setSchedule({ key: scheduleKey, error: error.message || "Unable to load prayer timings." });
+    });
+    return () => controller.abort();
+  }, [location, mode, scheduleDate, scheduleKey]);
 
   useEffect(() => {
     const timer = setInterval(() => setClockTick(Date.now()), 30000);
@@ -88,100 +64,60 @@ export default function NamazScreen() {
 
   async function requestLocation() {
     try {
-      setLoading(true);
-      setError("");
+      setLocationLoading(true);
+      setLocationError("");
       const permission = await Location.requestForegroundPermissionsAsync();
       if (permission.status !== "granted") {
         setLocation(null);
-        setError("Location permission is required to calculate prayer timings for your actual location.");
+        setLocationError("Allow location access to see prayer timings for where you are.");
         return;
       }
 
-      const current = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.Balanced
-      });
-      const coords = {
-        latitude: current.coords.latitude,
-        longitude: current.coords.longitude
-      };
-      setLocation(coords);
-
+      const current = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+      const coords = { latitude: current.coords.latitude, longitude: current.coords.longitude };
+      setLocation({ ...coords, timezone: deviceTimeZone() });
+      setLocationName("Current location");
+      // Expo reverse geocoding is only available on native platforms.
+      if (Platform.OS === "web") return;
       try {
-        const places = await Location.reverseGeocodeAsync(coords);
-        const place = places?.[0];
-        if (place) {
-          setLocationName([place.city || place.subregion, place.region].filter(Boolean).join(", ") || "Current location");
-        }
+        const [place] = await Location.reverseGeocodeAsync(coords);
+        if (place) setLocationName([place.city || place.subregion, place.region].filter(Boolean).join(", ") || "Current location");
       } catch {
-        setLocationName("Current location");
+        // Coordinates are enough for prayer times when a place name is unavailable.
       }
-    } catch (e) {
-      setError(e.message);
+    } catch (error) {
+      setLocationError(error.message || "Unable to find your current location.");
     } finally {
-      setLoading(false);
+      setLocationLoading(false);
     }
   }
 
-  async function loadDay() {
-    try {
-      setLoading(true);
-      setError("");
-      const data = await getPrayerTimes({
-        ...location,
-        date: fromIsoDate(selectedDate)
-      });
-      setResult(data);
-    } catch (e) {
-      setError(e.message);
-      setResult(null);
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function loadMonth() {
-    try {
-      const date = fromIsoDate(selectedDate);
-      const data = await getPrayerCalendar({
-        ...location,
-        year: date.getFullYear(),
-        month: date.getMonth() + 1
-      });
-      setMonthDays(data || []);
-    } catch (e) {
-      setError(e.message);
-      setMonthDays([]);
-    }
-  }
-
-  function changeDate(days) {
-    const date = fromIsoDate(selectedDate);
-    date.setDate(date.getDate() + days);
-    setSelectedDate(toIsoDate(date));
+  function changeDate(delta) {
+    setSelectedDate(current => {
+      const date = fromIsoDate(current);
+      if (mode === "MONTH") date.setMonth(date.getMonth() + delta, 1);
+      else date.setDate(date.getDate() + delta);
+      return toIsoDate(date);
+    });
   }
 
   const prayerItems = useMemo(() => {
-    if (!result?.timings) return [];
-    return PRAYER_DEFINITIONS.map(item => ({
-      ...item,
-      time: cleanPrayerTime(result.timings[item.key])
-    }));
-  }, [result]);
+    if (mode !== "DAY" || !currentSchedule?.data) return [];
+    return PRAYER_DEFINITIONS.flatMap(item => {
+      const time = prayerTime(currentSchedule.data.timings[item.key]);
+      return time ? [{ ...item, ...time }] : [];
+    });
+  }, [mode, currentSchedule]);
 
   const nearest = useMemo(() => {
-    if (selectedDate !== toIsoDate(new Date())) return null;
-    return getNearestPrayer(prayerItems, new Date(clockTick));
-  }, [prayerItems, selectedDate, clockTick]);
+    if (!location || !prayerItems.length) return null;
+    const now = clockInZone(new Date(clockTick), location.timezone);
+    return selectedDate === now.date ? nearestPrayer(prayerItems.filter(item => !item.end), now) : null;
+  }, [location, prayerItems, selectedDate, clockTick]);
 
-  const grouped = useMemo(
-    () => ["MORNING", "AFTERNOON", "EVENING"].map(group => ({
-      group,
-      items: prayerItems.filter(item => item.group === group)
-    })),
-    [prayerItems]
-  );
+  const hijriDay = useMemo(() => getMumineenDay(selectedDate), [selectedDate]);
 
-  if (loading && !result && !error) return <LoadingView />;
+  if (locationLoading && !location && !locationError) return <LoadingView />;
 
   return (
     <Screen>
@@ -190,7 +126,7 @@ export default function NamazScreen() {
           <Text style={styles.eyebrow}>LOCATION-BASED NAMAAZ</Text>
           <Text style={[styles.title, phone && styles.titlePhone]}>Timings that move with you.</Text>
           <Text style={styles.subtitle}>
-            Prayer timings are based on your current location, with the nearest prayer highlighted for today.
+            Daily and monthly timings from Mumineen.org for your current location.
           </Text>
         </View>
 
@@ -205,17 +141,17 @@ export default function NamazScreen() {
         </View>
       </View>
 
-      {error ? (
+      {locationError ? (
         <View style={styles.errorCard}>
-          <Text style={styles.errorTitle}>We need your location</Text>
-          <Text style={styles.errorText}>{error}</Text>
+          <Text style={styles.errorTitle}>Location unavailable</Text>
+          <Text style={styles.errorText}>{locationError}</Text>
           <Pressable style={styles.permissionButton} onPress={requestLocation}>
-            <Text style={styles.permissionText}>Allow location</Text>
+            <Text style={styles.permissionText}>Try location again</Text>
           </Pressable>
         </View>
       ) : null}
 
-      {result ? (
+      {location ? (
         <>
           <View style={styles.toolbar}>
             <View style={[styles.segmented, phone && styles.segmentedPhone]}>
@@ -227,21 +163,31 @@ export default function NamazScreen() {
             </View>
 
             <View style={styles.dateNavigator}>
-              <Pressable style={styles.dateButton} onPress={() => changeDate(-1)}><Text style={styles.dateButtonText}>‹</Text></Pressable>
+              <Pressable accessibilityRole="button" accessibilityLabel={mode === "DAY" ? "Previous day" : "Previous month"} style={styles.dateButton} onPress={() => changeDate(-1)}><Text style={styles.dateButtonText}>‹</Text></Pressable>
               <View style={styles.dateTextWrap}>
-                <Text style={styles.datePrimary}>{fromIsoDate(selectedDate).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "long" })}</Text>
-                <Text style={styles.dateSecondary}>{result?.date?.hijri?.date ? `${result.date.hijri.date} H` : selectedDate}</Text>
+                <Text style={styles.datePrimary}>{fromIsoDate(selectedDate).toLocaleDateString("en-IN", mode === "DAY" ? { weekday: "short", day: "numeric", month: "long" } : { month: "long", year: "numeric" })}</Text>
+                {mode === "DAY" ? <Text style={styles.dateSecondary}>{hijriDay.hijriDay} {hijriDay.hijriMonthName} {hijriDay.hijriYear} H</Text> : null}
               </View>
-              <Pressable style={styles.dateButton} onPress={() => changeDate(1)}><Text style={styles.dateButtonText}>›</Text></Pressable>
+              <Pressable accessibilityRole="button" accessibilityLabel={mode === "DAY" ? "Next day" : "Next month"} style={styles.dateButton} onPress={() => changeDate(1)}><Text style={styles.dateButtonText}>›</Text></Pressable>
             </View>
           </View>
 
-          {mode === "DAY" ? (
+          {!currentSchedule ? (
+            <ActivityIndicator color={colors.primary} style={styles.loading} accessibilityLabel="Loading prayer timings" />
+          ) : currentSchedule.error ? (
+            <View style={styles.errorCard}>
+              <Text style={styles.errorTitle}>Prayer timings unavailable</Text>
+              <Text style={styles.errorText}>{currentSchedule.error}</Text>
+              <Pressable style={styles.permissionButton} onPress={() => setRevision(value => value + 1)}>
+                <Text style={styles.permissionText}>Retry timings</Text>
+              </Pressable>
+            </View>
+          ) : mode === "DAY" ? (
             <View style={[styles.contentLayout, isWide && styles.contentLayoutWide]}>
               <View style={[styles.nowCard, phone && styles.nowCardPhone, isWide && styles.nowCardWide]}>
                 <Text style={styles.nowEyebrow}>{nearest ? "NEAREST TO CURRENT TIME" : "SELECTED DATE"}</Text>
                 <Text style={styles.nowPrayer}>{nearest?.name || "Prayer schedule"}</Text>
-                <Text style={styles.nowTime}>{nearest?.time || result?.date?.readable || "—"}</Text>
+                <Text style={styles.nowTime}>{nearest?.time || fromIsoDate(selectedDate).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}</Text>
                 {nearest ? (
                   <Text style={styles.nowHint}>Highlighted below based on the current time.</Text>
                 ) : (
@@ -250,10 +196,10 @@ export default function NamazScreen() {
               </View>
 
               <View style={styles.groupList}>
-                {grouped.map(section => (
-                  <View key={section.group} style={styles.groupSection}>
-                    <Text style={styles.groupTitle}>{GROUP_LABELS[section.group]}</Text>
-                    {section.items.map(item => {
+                {Object.entries(GROUP_LABELS).map(([group, label]) => (
+                  <View key={group} style={styles.groupSection}>
+                    <Text style={styles.groupTitle}>{label}</Text>
+                    {prayerItems.filter(item => item.group === group).map(item => {
                       const active = nearest?.key === item.key;
                       return (
                         <View key={item.key} style={[styles.prayerCard, narrow && styles.prayerCardNarrow, active && styles.prayerCardActive]}>
@@ -261,7 +207,10 @@ export default function NamazScreen() {
                             <Text style={[styles.prayerName, active && styles.prayerNameActive]}>{item.name}</Text>
                             <Text style={[styles.prayerMeta, active && styles.prayerMetaActive]}>{active ? "Nearest now" : GROUP_LABELS[item.group]}</Text>
                           </View>
-                          <Text style={[styles.prayerTime, active && styles.prayerTimeActive]}>{item.time}</Text>
+                          <View style={styles.timeColumn}>
+                            <Text style={[styles.prayerTime, active && styles.prayerTimeActive]}>{item.time}</Text>
+                            {item.date > selectedDate ? <Text style={styles.prayerMeta}>Next day</Text> : null}
+                          </View>
                         </View>
                       );
                     })}
@@ -272,31 +221,20 @@ export default function NamazScreen() {
           ) : (
             <View style={styles.monthCard}>
               <Text style={styles.monthTitle}>Monthly prayer timings</Text>
-              <Text style={styles.monthSubtitle}>Monthly timings for the same location.</Text>
-              <ScrollView horizontal={phone} showsHorizontalScrollIndicator={false} contentContainerStyle={phone ? styles.monthScrollContent : undefined}>
-                <View style={phone ? styles.monthTablePhone : styles.monthTable}>
+              <Text style={styles.monthSubtitle}>Swipe or scroll sideways to see all timings. * Indicates after midnight the next day.</Text>
+              <ScrollView horizontal contentContainerStyle={styles.monthScrollContent}>
+                <View style={styles.monthTable}>
                   <View style={styles.monthHeader}>
                     <Text style={[styles.monthCell, styles.monthDate]}>Date</Text>
-                    <Text style={styles.monthCell}>Fajr</Text>
-                    <Text style={styles.monthCell}>Sunrise</Text>
-                    <Text style={styles.monthCell}>Asr</Text>
-                    <Text style={styles.monthCell}>Maghrib</Text>
+                    {PRAYER_DEFINITIONS.map(item => <Text key={item.key} style={styles.monthCell}>{item.short}</Text>)}
                   </View>
-                  {monthDays.map(day => (
-                    <Pressable
-                      key={day.date.gregorian.date}
-                      style={styles.monthRow}
-                      onPress={() => {
-                        const [dd, mm, yyyy] = day.date.gregorian.date.split("-");
-                        setSelectedDate(`${yyyy}-${mm}-${dd}`);
-                        setMode("DAY");
-                      }}
-                    >
-                      <Text style={[styles.monthCell, styles.monthDate]}>{day.date.gregorian.day} {day.date.gregorian.month.en.slice(0, 3)}</Text>
-                      <Text style={styles.monthCell}>{cleanPrayerTime(day.timings.Fajr)}</Text>
-                      <Text style={styles.monthCell}>{cleanPrayerTime(day.timings.Sunrise)}</Text>
-                      <Text style={styles.monthCell}>{cleanPrayerTime(day.timings.Asr)}</Text>
-                      <Text style={styles.monthCell}>{cleanPrayerTime(day.timings.Maghrib)}</Text>
+                  {currentSchedule.data.map(day => (
+                    <Pressable key={day.date} style={styles.monthRow} onPress={() => { setSelectedDate(day.date); setMode("DAY"); }}>
+                      <Text style={[styles.monthCell, styles.monthDate]}>{fromIsoDate(day.date).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}</Text>
+                      {PRAYER_DEFINITIONS.map(item => {
+                        const time = prayerTime(day.timings[item.key]);
+                        return <Text key={item.key} style={styles.monthCell}>{time?.time || "—"}{time?.date > day.date ? "*" : ""}</Text>;
+                      })}
                     </Pressable>
                   ))}
                 </View>
@@ -364,9 +302,10 @@ const styles = StyleSheet.create({
   monthCard: { backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 20, padding: 14, overflow: "hidden" },
   monthTitle: { color: colors.text, fontWeight: "900", fontSize: 18 },
   monthSubtitle: { color: colors.muted, marginTop: 4, marginBottom: 14, fontSize: 12 },
-  monthTable: { width: "100%" },
-  monthTablePhone: { minWidth: 560 },
-  monthScrollContent: { paddingBottom: 2 },
+  monthTable: { minWidth: 880, flex: 1 },
+  monthScrollContent: { flexGrow: 1, paddingBottom: 2 },
+  timeColumn: { alignItems: "flex-end" },
+  loading: { marginVertical: spacing.xl },
   monthHeader: { flexDirection: "row", paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: colors.border, backgroundColor: colors.background },
   monthRow: { flexDirection: "row", paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: colors.border },
   monthCell: { flex: 1, textAlign: "center", color: colors.text, fontSize: 11 },

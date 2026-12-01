@@ -45,6 +45,18 @@ const { announcementsApi } = loadModule("src/api/announcementsApi.js", {
 const roleUtils = require("../src/utils/userRoles");
 const permissions = loadModule("src/constants/roles.js", { "../utils/userRoles": roleUtils });
 
+test("links a selected Takhmeen on both payment POST routes only", () => {
+  const form = { considerTakhmeen: true, takhmeenId: "29" };
+  for (const create of [accountsApi.createPayment, accountsApi.createReceipt]) {
+    assert.equal(create(form).body.takhmeenId, 29);
+    assert.equal(create(form).body.considerTakhmeen, true);
+    assert.equal(Object.hasOwn(create({ ...form, considerTakhmeen: false }).body, "takhmeenId"), false);
+  }
+  const edit = accountsApi.updatePayment(1, form);
+  assert.equal(Object.hasOwn(edit.body, "takhmeenId"), false);
+  assert.equal(Object.hasOwn(edit.body, "considerTakhmeen"), false);
+});
+
 test("requests the selected bank and holder's paginated cheque list without guessing a status", () => {
   const request = accountsApi.getCheques({ bankAccountId: 9, mine: true, pageNumber: 2 });
   const url = new URL(request.url, "https://example.test");
